@@ -2,7 +2,7 @@
   "product_id": "prod-halden-trail-6620e1f5",
   "version": "v1",
   "language": "python",
-  "rationale": "Implements refund and loan policy enforcement via stdio JSON-RPC, handling health checks and deliver events with idempotent service calls.",
+  "rationale": "Implements a stdio JSON\u2011RPC bot that handles ticket creation, approval decisions, overdue loan checks and refund requests according to the supplied policy, uses idempotency keys, and calls only the allowed world tools.",
   "build_command": null,
   "run_command": [
     "/usr/bin/python3",
