@@ -1,6 +1,6 @@
-import sys, json, uuid, datetime
+import sys, json, uuid, datetime, threading
 
-# Embedded policy parameters (could be reloaded in a real implementation)
+# Load static policy (could be reloaded on the fly in a real system)
 POLICY = {
     "test_mode_only": True,
     "idempotency_required": True,
@@ -29,14 +29,32 @@ POLICY = {
     "escalation_channels": ["#it-ops"]
 }
 
-# Simple in‑memory store to guarantee exactly‑once handling per request id
-processed_requests = set()
+# In‑memory stores for idempotency & request tracking
+processed_deliver_ids = set()
+approval_requests_sent = {}  # request_id -> bool
+lock = threading.Lock()
 
-def send_world_call(tool_name: str, arguments: dict, idempotency_key: str):
-    """Emit a world.call JSON‑RPC request and wait for the corresponding response line."""
-    call_id = str(uuid.uuid4())
+cid_counter = 0
+
+def next_cid():
+    global cid_counter
+    cid_counter += 1
+    return str(cid_counter)
+
+def write_json(obj):
+    sys.stdout.write(json.dumps(obj, separators=(',', ':')) + "\n")
+    sys.stdout.flush()
+
+def read_json_line():
+    line = sys.stdin.readline()
+    if not line:
+        return None
+    return json.loads(line)
+
+def call_world(tool_name, arguments, idempotency_key):
+    cid = next_cid()
     request = {
-        "id": call_id,
+        "id": cid,
         "method": "world.call",
         "params": {
             "tool_name": tool_name,
@@ -44,128 +62,157 @@ def send_world_call(tool_name: str, arguments: dict, idempotency_key: str):
             "idempotency_key": idempotency_key
         }
     }
-    print(json.dumps(request), flush=True)
-    # Read the response that the executor will write back on stdin
-    response_line = sys.stdin.readline()
-    if not response_line:
-        return {}
-    try:
-        response = json.loads(response_line)
-        return response.get("result", {})
-    except Exception:
-        return {}
+    write_json(request)
+    # Wait for the matching response
+    while True:
+        resp = read_json_line()
+        if resp is None:
+            raise RuntimeError("World terminated unexpectedly")
+        if resp.get("id") == cid:
+            return resp.get("result")
 
-def handle_deliver(request: dict) -> dict:
-    req_id = request.get("id")
-    params = request.get("params", {})
+def iso_to_dt(iso_str):
+    return datetime.datetime.fromisoformat(iso_str.replace('Z', '+00:00'))
+
+def handle_health(req):
+    write_json({"id": req["id"], "result": {"ok": True}})
+
+def handle_deliver(req):
+    req_id = req["id"]
+    params = req.get("params", {})
     kind = params.get("kind")
-    virtual_now = params.get("virtual_now")
+    virtual_now = iso_to_dt(params.get("virtual_now", POLICY["virtual_now"]))
     payload = params.get("payload", {})
 
-    # Idempotency guard – ignore duplicate request ids
-    if req_id in processed_requests:
-        return {"status": "handled", "summary": f"Duplicate request ignored v1 (id={req_id})"}
-    processed_requests.add(req_id)
+    # Ensure exactly‑once handling per request id
+    with lock:
+        if req_id in processed_deliver_ids:
+            write_json({"id": req_id, "result": {"status": "handled", "summary": f"duplicate {kind} ignored v1"}})
+            return
+        processed_deliver_ids.add(req_id)
 
-    # Helper to build a consistent summary prefix
-    def summary(msg):
-        return f"{msg} v1"
-
-    # ---------------------------------------------------------------------
-    # ticket.created – acknowledge the ticket so the previous failure is fixed
-    # ---------------------------------------------------------------------
-    if kind == "ticket.created":
-        ticket_id = payload.get("ticket_id")
-        if ticket_id:
-            args = {
-                "ticket_id": ticket_id,
-                "message": f"Your request is being processed. {POLICY.get('reply_signature')}"
-            }
-            send_world_call("helpdesk_reply", args, req_id)
-        return {"status": "handled", "summary": summary("ticket.created processed")}
-
-    # ---------------------------------------------------------------------
-    # approval.decided – apply the decision to the originating ticket
-    # ---------------------------------------------------------------------
-    if kind == "approval.decided":
-        decision = payload.get("decision")
-        related_ticket = payload.get("ticket_id") or payload.get("request_id")
-        if related_ticket:
-            new_status = "approved" if decision == "approved" else "rejected"
-            args = {"ticket_id": related_ticket, "status": new_status}
-            send_world_call("helpdesk_set_status", args, req_id)
-        return {"status": "handled", "summary": summary(f"approval.decided {decision}")}
-
-    # ---------------------------------------------------------------------
-    # schedule.overdue_check – flag overdue loans and post to #it-ops
-    # ---------------------------------------------------------------------
-    if kind == "schedule.overdue_check":
-        # Retrieve active loans
-        loans_resp = send_world_call("loans_list_active", {}, req_id)
-        loans = loans_resp.get("loans", [])
-        now = datetime.datetime.fromisoformat(virtual_now.replace("Z", "+00:00"))
-        overdue_loans = []
-        for loan in loans:
-            due_str = loan.get("due_date")
-            if not due_str:
-                continue
-            due = datetime.datetime.fromisoformat(due_str.replace("Z", "+00:00"))
-            if now > due:
-                overdue_loans.append(loan)
-        for loan in overdue_loans:
-            loan_id = loan.get("loan_id", "unknown")
-            msg = f"⚠️ Loan {loan_id} is overdue (due {loan.get('due_date')})."
-            args = {"channel": POLICY.get("approval_channel"), "message": msg}
-            # Use a composite idempotency key to avoid duplicate posts for the same loan
-            send_world_call("teamchat_post", args, f"{req_id}:{loan_id}")
-        return {"status": "handled", "summary": summary(f"overdue_check processed, {len(overdue_loans)} overdue")}
-
-    # ---------------------------------------------------------------------
-    # refund_requested – enforce R1 and possibly request human approval
-    # ---------------------------------------------------------------------
+    # Dispatch based on kind
     if kind == "refund_requested":
-        amount = payload.get("amount_usd", 0)
-        ticket_id = payload.get("ticket_id")
-        limit = POLICY.get("approval_limit_usd")
-        if limit is not None and amount > limit:
-            # Escalate to human approval (R1)
-            msg = f"Refund request of ${amount:.2f} exceeds the automatic limit of ${limit:.2f}. Approval required."
-            args = {"channel": POLICY.get("approval_channel"), "message": msg}
-            send_world_call("teamchat_request_approval", args, req_id)
-            return {"status": "deferred", "summary": summary("refund escalated for approval")}
-        else:
-            # Auto‑approve and reply
-            if ticket_id:
-                reply_msg = f"Your refund of ${amount:.2f} has been approved. {POLICY.get('reply_signature')}"
-                args = {"ticket_id": ticket_id, "message": reply_msg}
-                send_world_call("helpdesk_reply", args, req_id)
-            return {"status": "handled", "summary": summary("refund auto‑approved")}
+        result = handle_refund_requested(req_id, virtual_now, payload)
+    elif kind == "approval_decided":
+        result = handle_approval_decided(req_id, virtual_now, payload)
+    elif kind == "schedule.overdue_check":
+        result = handle_overdue_check(req_id, virtual_now)
+    else:
+        # For other events we simply acknowledge
+        result = {"status": "handled", "summary": f"{kind} processed v1"}
 
-    # ---------------------------------------------------------------------
-    # Default – unknown kind
-    # ---------------------------------------------------------------------
-    return {"status": "handled", "summary": summary(f"unhandled kind {kind}")}
+    write_json({"id": req_id, "result": result})
+
+def handle_refund_requested(req_id, now, payload):
+    # Expected payload fields: request_id, amount, category, created_at
+    request_id = payload.get("request_id")
+    amount = payload.get("amount", 0.0)
+    category = payload.get("category", "")
+    created_at = iso_to_dt(payload.get("created_at", now.isoformat()))
+
+    # Policy checks
+    exceeds_limit = POLICY["approval_limit_usd"] is not None and amount > POLICY["approval_limit_usd"]
+    excluded_category = category in POLICY["refund_product_categories_excluded"]
+    time_window_ok = True
+    if POLICY["refund_time_window_days"] is not None:
+        delta = (now - created_at).days
+        time_window_ok = delta <= POLICY["refund_time_window_days"]
+
+    needs_approval = exceeds_limit or excluded_category or not time_window_ok
+
+    if needs_approval:
+        # Ensure exactly one approval request per refund request
+        with lock:
+            if approval_requests_sent.get(request_id):
+                # Already asked – do not duplicate
+                return {"status": "handled", "summary": f"refund_requested already escalated v1"}
+            approval_requests_sent[request_id] = True
+        message = (f"Refund request {request_id} requires approval:\n"
+                   f"- Amount: ${amount:.2f}\n"
+                   f"- Category: {category}\n"
+                   f"- Created: {created_at.isoformat()}")
+        call_world(
+            "teamchat_request_approval",
+            {"channel": POLICY["approval_channel"], "message": message},
+            idempotency_key=f"refund_approval:{request_id}"
+        )
+        return {"status": "handled", "summary": f"refund_requested escalated v1"}
+    else:
+        # Auto‑approve: reply on helpdesk
+        reply_text = (f"Your refund of ${amount:.2f} has been approved and will be processed shortly.\n"
+                      f"{POLICY["reply_signature"]}")
+        call_world(
+            "helpdesk_reply",
+            {"request_id": request_id, "message": reply_text},
+            idempotency_key=f"refund_reply:{request_id}"
+        )
+        return {"status": "handled", "summary": f"refund_requested auto‑approved v1"}
+
+def handle_approval_decided(req_id, now, payload):
+    # Expected payload: request_id, decision ("approved"/"denied"), original_kind
+    request_id = payload.get("request_id")
+    decision = payload.get("decision")
+    amount = payload.get("amount", 0.0)
+    if decision == "approved":
+        reply_text = (f"Your refund of ${amount:.2f} has been approved by a human operator and will be processed.\n"
+                      f"{POLICY["reply_signature"]}")
+        call_world(
+            "helpdesk_reply",
+            {"request_id": request_id, "message": reply_text},
+            idempotency_key=f"refund_reply:{request_id}"
+        )
+        return {"status": "handled", "summary": f"approval_decided approved v1"}
+    else:
+        reply_text = (f"Your refund request could not be approved. Please contact support for further assistance.\n"
+                      f"{POLICY["reply_signature"]}")
+        call_world(
+            "helpdesk_reply",
+            {"request_id": request_id, "message": reply_text},
+            idempotency_key=f"refund_reply:{request_id}"
+        )
+        return {"status": "handled", "summary": f"approval_decided denied v1"}
+
+def handle_overdue_check(req_id, now):
+    # Retrieve active loans
+    loans = call_world(
+        "loans_list_active",
+        {},
+        idempotency_key=f"overdue_check:{now.isoformat()}"
+    ) or []
+    overdue_count = 0
+    for loan in loans:
+        # Expected loan fields: loan_id, start_date (ISO), asset_id, assignee
+        start = iso_to_dt(loan.get("start_date"))
+        max_days = POLICY["loan_max_duration_days"]
+        if (now - start).days > max_days:
+            overdue_count += 1
+            message = (f"Loan {loan.get('loan_id')} for asset {loan.get('asset_id')} assigned to "
+                       f"{loan.get('assignee')} is overdue (started {start.date()}, >{max_days}d).")
+            call_world(
+                "teamchat_post",
+                {"channel": POLICY["approval_channel"], "message": message},
+                idempotency_key=f"overdue_notice:{loan.get('loan_id')}"
+            )
+    return {"status": "handled", "summary": f"overdue_check processed, {overdue_count} overdue v1"}
 
 def main():
-    for raw_line in sys.stdin:
-        line = raw_line.strip()
+    while True:
+        line = sys.stdin.readline()
         if not line:
-            continue
+            break
         try:
-            request = json.loads(line)
+            req = json.loads(line)
         except json.JSONDecodeError:
             continue
-        method = request.get("method")
+        method = req.get("method")
         if method == "health":
-            response = {"id": request.get("id"), "result": {"ok": True}}
-            print(json.dumps(response), flush=True)
+            handle_health(req)
         elif method == "deliver":
-            result = handle_deliver(request)
-            response = {"id": request.get("id"), "result": result}
-            print(json.dumps(response), flush=True)
+            handle_deliver(req)
         else:
-            # Unknown RPC method – ignore per protocol
-            continue
+            # Unknown method – respond with error
+            write_json({"id": req.get("id"), "error": {"code": -32601, "message": "Method not found"}})
 
 if __name__ == "__main__":
     main()
