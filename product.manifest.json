@@ -1,0 +1,14 @@
+{
+  "product_id": "prod-halden-trail-6620e1f5",
+  "version": "v1",
+  "language": "python",
+  "rationale": "Implements refund and loan policy enforcement via stdio JSON-RPC, handling health checks and deliver events with idempotent service calls.",
+  "build_command": null,
+  "run_command": [
+    "/usr/bin/python3",
+    "-u",
+    "main.py"
+  ],
+  "protocol": "stdio_jsonrpc_v1",
+  "test_language": "python"
+}
